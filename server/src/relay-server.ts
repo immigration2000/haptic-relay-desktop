@@ -1,3 +1,39 @@
+// =============================================================================
+// [릴레이 서버] 방을 만들고, 입장을 통제하고, 모션을 나눠주는 독립 서버
+// =============================================================================
+// 이 서버는 데스크톱 앱과 완전히 별개의 프로세스입니다. `npm run server:dev` 로 띄웁니다.
+// 한 프로세스가 두 가지 역할을 동시에 합니다.
+//
+//   1) Control API (HTTP)   : 방 생성/입장 신청을 받고 토큰을 발급
+//        POST /api/rooms                 방 생성 -> hostToken
+//        POST /api/rooms/:name/join      입장 신청 -> viewerToken
+//        GET  /api/rooms                 공개 방 목록 (앱의 "방 찾기")
+//        GET  /healthz                   생존 확인
+//        GET  /metrics                   운영 지표 (토큰 필요)
+//
+//   2) Relay Node (WebSocket / Socket.IO) : 실제 모션을 중계
+//        room:create      방장이 hostToken 을 내고 방에 바인딩
+//        viewer:join      시청자가 viewerToken 을 내고 입장
+//        m                모션 패킷 (가장 자주 오가는 이벤트)
+//        room:stop        긴급 정지
+//
+// 왜 HTTP 와 WebSocket 을 나눴나?
+//   비밀번호 확인, 정원 확인 같은 "한 번만 하면 되는 검사"는 HTTP 로 처리하고,
+//   소켓은 검사 없이 토큰만 확인해 빠르게 중계에만 집중하게 하려는 구조입니다.
+//   소켓 이벤트마다 비밀번호를 확인하면 초당 수십 번 낭비가 생깁니다.
+//
+// 상태를 담는 Map 들 (파일 위쪽에 모여 있음)
+//   hostRoomsBySocket    소켓ID -> 방이름 (이 소켓이 어느 방의 방장인가)
+//   viewerSessions       소켓ID -> 시청자 정보
+//   pendingApprovals     승인 대기 중인 시청자
+//   activeRooms          방이름 -> 방 정보 (모션 중계에 쓰는 빠른 캐시)
+//
+// activeRooms 와 roomRegistry 를 왜 둘 다 두나?
+//   roomRegistry 는 메모리 또는 Redis 에 저장되는 "진짜" 저장소입니다.
+//   모션은 초당 수십 번 오는데 매번 Redis 를 치면 느립니다. 그래서 중계에 필요한 정보만
+//   activeRooms 에 캐시해두고 씁니다.
+// =============================================================================
+
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { Server, type Socket } from 'socket.io';
 import type { MotionFrame, RoomDirectoryResponse, RoomSettings, ViewerSession } from '../../src/shared/protocol.js';
@@ -427,8 +463,14 @@ function createRelayToken(payload: Omit<RelayTokenPayload, 'exp'>) {
   }, tokenSecret);
 }
 
+/**
+ * 방장이 보낸 모션 한 프레임을 같은 방의 시청자 전원에게 뿌립니다.
+ * 이 함수가 이 서버에서 가장 자주 실행되는 코드입니다(초당 수십 번 x 방 개수).
+ */
 async function forwardMotion(socket: Socket, roomName: string, frame: MotionFrame) {
   const room = activeRooms.get(roomName);
+  // 이 소켓이 정말 그 방의 방장인지 확인합니다.
+  // 이 한 줄이 없으면 아무 시청자나 남의 방에 모션을 쏠 수 있습니다.
   if (!room || room.hostSocketId !== socket.id) return;
 
   refillMotionTokens(room);
@@ -452,6 +494,8 @@ async function forwardMotion(socket: Socket, roomName: string, frame: MotionFram
     durationMs: frame.durationMs ?? 0
   };
 
+  // socket.to(방)  = 그 방의 "나를 뺀" 모두에게. io.to(방) 이면 방장 자신에게도 되돌아옵니다.
+  // volatile       = 밀리면 쌓지 말고 버림. 오래된 모션은 늦게 도착해봐야 방해만 됩니다.
   socket.to(room.roomName).volatile.compress(false).emit('m', encodeMotionPacket(safeFrame));
 }
 
@@ -591,11 +635,24 @@ function getRoomCapacity(room: RoomRecord) {
   return roomRegistry.listRelayNodes().find(node => node.id === room.relayNodeId)?.maxViewers ?? maxViewersPerRoom;
 }
 
+/**
+ * [토큰 버킷] 방마다 "초당 몇 프레임까지 중계할지" 제한하는 장치입니다.
+ *
+ * 물통에 물이 일정 속도로 채워지고, 프레임 하나를 보낼 때마다 한 컵씩 퍼간다고 생각하면 됩니다.
+ * 물이 없으면 그 프레임은 버립니다(droppedFrames).
+ *
+ * 왜 "1초에 N개까지"로 단순하게 세지 않나?
+ *   타이머는 정확하지 않아서 60Hz 로 보내도 실제로는 61개가 몰릴 때가 있습니다.
+ *   단순 카운트 방식이면 그때마다 멀쩡한 프레임을 버립니다.
+ *   토큰 버킷은 burstFrames 만큼 여유분을 허용해서 이런 미세한 흔들림을 넘겨줍니다.
+ */
 function refillMotionTokens(room: RoomRecord) {
   const now = Date.now();
   const elapsedMs = now - room.lastTokenRefillAt;
   if (elapsedMs <= 0) return;
 
+  // 지난 시간에 비례해 토큰을 채우되, 최대치(burstFrames)를 넘지 않게 합니다.
+  // 이 상한이 없으면 오래 쉬었다가 한꺼번에 수백 개를 쏟아낼 수 있습니다.
   const refill = elapsedMs * (relayMaxHz / 1000);
   room.motionTokens = Math.min(burstFrames, room.motionTokens + refill);
   room.lastTokenRefillAt = now;

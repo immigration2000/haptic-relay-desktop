@@ -1,3 +1,30 @@
+// =============================================================================
+// [Electron main 프로세스] 앱의 뇌. 창을 만들고 모든 기능을 배선하는 곳
+// =============================================================================
+// 이 파일이 하는 일은 크게 네 가지입니다.
+//
+//   1) 보안 설정         configureSecurityPolicy()  - CSP, 새 창 차단, 이동 차단
+//   2) 창 생성           createWindow()             - preload 를 붙여 BrowserWindow 를 염
+//   3) 서비스 조립       HardwareController + RelayClient 를 만들고 콜백으로 연결
+//   4) IPC 배선          ipcMain.handle('채널', ...) - 화면의 요청을 실제 기능으로 연결
+//
+// 화면(React)은 이 파일의 함수를 직접 부를 수 없습니다. 반드시 preload 를 거칩니다.
+//   화면: window.hapticRelay.sendMotion(0.5, 0.4)
+//     -> preload.cts:  ipcRenderer.invoke('hardware:send', 0.5, 0.4)
+//       -> 이 파일:    ipcMain.handle('hardware:send', ...) 가 받아서 처리
+//
+// 반대 방향(main -> 화면)은 sendToRenderer(mainWindow, '채널', 값) 을 씁니다.
+// 창이 이미 닫혔을 때 보내면 터지므로 그 헬퍼가 창 존재 여부를 확인해 줍니다.
+//
+// assertTrustedSender 가 모든 handle 첫 줄에 있는 이유
+//   IPC 채널은 이 앱의 창이 아닌 곳에서도 호출될 여지가 있습니다.
+//   "정말 우리 창에서 온 요청인가"를 먼저 확인하고 나서 하드웨어를 건드립니다.
+//
+// 값 검증(validate*)을 왜 여기서 또 하나?
+//   화면에서 이미 확인했더라도 main 은 화면을 믿지 않습니다.
+//   여기가 시리얼포트에 실제로 쓰는 마지막 관문이라, 잘못된 값이 장비로 가면 안 됩니다.
+// =============================================================================
+
 import { app, BrowserWindow, clipboard, dialog, ipcMain, session } from 'electron';
 import fs from 'node:fs/promises';
 import path from 'node:path';

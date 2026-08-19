@@ -1,3 +1,31 @@
+// =============================================================================
+// [릴레이 클라이언트] 이 앱이 릴레이 서버와 대화하는 창구 (main 프로세스에서 동작)
+// =============================================================================
+// 방장이든 시청자든 이 클래스 하나를 씁니다. 하는 일은 크게 넷입니다.
+//   1) HTTP 로 방 생성/입장을 신청해 토큰을 받는다      (createRoom / joinRoom)
+//   2) WebSocket 으로 붙어 토큰을 제출한다              (connect + room:create / viewer:join)
+//   3) 내 모션을 서버로 보낸다                          (publishMotion -> flushLatest)
+//   4) 남의 모션을 받아 하드웨어 쪽으로 넘긴다          ('m' 핸들러 -> onMotion)
+//
+// 이 파일의 핵심 장치 세 가지만 알면 나머지는 쉽습니다.
+//
+// (1) 최신 프레임만 보내기 (latestFrame + flushLatest)
+//     모션은 초당 수십 번 발생합니다. 전부 보내면 네트워크가 밀립니다.
+//     그래서 latestFrame 에 "가장 최근 것 하나"만 담아두고 일정 간격으로 그것만 보냅니다.
+//     밀린 옛날 움직임은 어차피 쓸모가 없으니 버리는 것이 맞습니다.
+//
+// (2) 순서 추적 (MotionSequenceTracker)
+//     패킷은 순서가 뒤바뀌거나 중복될 수 있습니다. sequence 번호를 비교해
+//     이미 지나간 프레임은 버립니다. 안 그러면 움직임이 뒤로 튑니다.
+//
+// (3) 지연 버퍼 (MotionDelayBuffer)
+//     받은 프레임을 사용자가 정한 시간만큼 늦춰 내보냅니다. 영상 싱크용입니다.
+//
+// 재접속 처리
+//     연결이 끊겼다 붙으면 session 에 저장해둔 토큰으로 자동 재입장합니다(rejoinSession).
+//     사용자가 방 정보를 다시 입력할 필요가 없습니다.
+// =============================================================================
+
 import { io, Socket } from 'socket.io-client';
 import { performance } from 'node:perf_hooks';
 import type { ApprovalRequest, MotionFrame, RoomDirectoryResponse, RoomSettings, ViewerSession } from '../protocol.js';
@@ -53,31 +81,50 @@ export type MotionSequenceStats = {
 export class MotionSequenceTracker {
   private stats: MotionSequenceStats = emptyMotionSequenceStats();
 
+  /**
+   * 이 프레임을 받아들일지(true) 버릴지(false) 판단합니다.
+   *
+   * 네트워크는 순서를 보장하지 않습니다. 3번 다음에 5번이 오거나, 4번이 두 번 올 수 있습니다.
+   * 이미 지나간 프레임을 그대로 쓰면 움직임이 뒤로 튀기 때문에 여기서 걸러냅니다.
+   */
   accept(frame: MotionFrame) {
     this.stats.receivedFrames += 1;
 
+    // v1 패킷에는 sequence 자체가 없습니다. 판단할 근거가 없으니 그냥 통과시킵니다.
     if (frame.protocolVersion !== 2 || frame.sequence === undefined) {
       this.stats.acceptedFrames += 1;
       return true;
     }
 
+    // `>>> 0` 은 "부호 없는 32비트 정수로 취급하라"는 뜻입니다.
+    // JavaScript 의 숫자는 기본이 부호 있는(음수 가능) 형태라, 이 처리를 안 하면
+    // 아래 뺄셈에서 음수가 나와 비교가 틀어집니다.
     const sequence = frame.sequence >>> 0;
     if (this.stats.lastSequence === undefined) {
+      // 첫 프레임은 비교 대상이 없으므로 기준점으로 삼습니다.
       this.stats.lastSequence = sequence;
       this.stats.acceptedFrames += 1;
       return true;
     }
 
+    // sequence 는 4바이트라 4294967295 다음에 0 으로 한 바퀴 돕니다(wrap around).
+    // 그래서 단순히 `sequence > lastSequence` 로 비교하면 한 바퀴 돈 순간 전부 "과거"로 잘못 판정됩니다.
+    // 대신 두 값의 차이를 부호 없는 32비트로 계산하면 한 바퀴를 넘어도 올바르게 나옵니다.
+    //   차이가 0            -> 같은 프레임이 또 온 것 (중복)
+    //   차이가 절반보다 큼  -> 사실은 "뒤로 간" 것 (늦게 도착한 과거 프레임)
+    //   그 외               -> 정상적으로 앞으로 간 것
     const forwardDistance = (sequence - this.stats.lastSequence) >>> 0;
     if (forwardDistance === 0) {
       this.stats.duplicateFrames += 1;
       return false;
     }
     if (forwardDistance >= 0x8000_0000) {
+      // 0x80000000 = 전체 범위의 절반. 이보다 크면 앞으로 간 게 아니라 뒤로 간 것으로 봅니다.
       this.stats.outOfOrderFrames += 1;
       return false;
     }
 
+    // 3번 다음에 6번이 왔다면 4, 5번은 유실된 것입니다. 차이에서 1을 빼면 유실 개수가 됩니다.
     this.stats.lostFrames += forwardDistance - 1;
     this.stats.lastSequence = sequence;
     this.stats.acceptedFrames += 1;
@@ -442,6 +489,13 @@ export class RelayClient {
     }
   }
 
+  /**
+   * 쌓아둔 "가장 최근 프레임 하나"를 실제로 서버에 보냅니다.
+   *
+   * volatile      : 지금 못 보내는 상황이면 큐에 쌓지 말고 그냥 버리라는 뜻입니다.
+   *                 모션은 최신 값이 전부라, 밀린 옛날 프레임을 나중에 보내면 오히려 해롭습니다.
+   * compress(false): 20바이트짜리를 압축하면 오히려 CPU만 쓰고 크기는 거의 안 줄어듭니다.
+   */
   private flushLatest() {
     if (!this.socket?.connected || !this.roomName || !this.latestFrame) return;
 

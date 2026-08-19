@@ -1,3 +1,33 @@
+// =============================================================================
+// [하드웨어 컨트롤러] 시리얼 포트로 실제 장비를 움직이는 마지막 단계
+// =============================================================================
+// 모션 프레임 하나가 장비에 닿기까지 이 파일 안에서 거치는 순서:
+//
+//   queueMotion(frame)
+//     +- applyProtection   : 시청자 보호 설정 적용 (강도 상한, 위치 범위, 일시정지)
+//     +- latestFrame 에 저장하고 타이머 예약
+//   flushLatest()
+//     +- applyProfile      : 장비 프로필 적용 (스트로크 범위, 방향 반전)
+//     +- encodeTCodeMotion : T-Code 문자열로 변환
+//     +- writePayload      : 시리얼 포트에 실제로 쓰기
+//
+// 왜 보호(protection)와 프로필(profile)을 나눠서 적용하나?
+//   protection = "시청자가 원하는 한계".   예: 강도 50% 넘는 건 싫다
+//   profile    = "내 장비의 물리적 특성". 예: 이 기기는 0.2~0.8 구간만 안전하다
+//   성격이 다르므로 따로 관리하고, 보호를 먼저 적용합니다.
+//
+// 안전장치 두 가지 (사람 몸에 닿는 기기라서 넣은 것)
+//   1) safety timeout : 새 모션이 일정 시간 안 오면 자동으로 정지합니다.
+//                       네트워크가 끊겼는데 장비가 마지막 자세로 계속 있는 것을 막습니다.
+//   2) emergencyStop  : 쓰기가 실패하면 { stopped: false } 를 돌려줍니다.
+//                       "정지했다"고 거짓으로 말하지 않는 것이 핵심입니다.
+//                       화면은 이 값을 보고 "전원을 직접 차단하라"고 안내합니다.
+//
+// writing 플래그가 있는 이유
+//   시리얼 쓰기는 느립니다. 이전 쓰기가 안 끝났는데 또 쓰면 명령이 섞입니다.
+//   그래서 한 번에 하나만 쓰고, 그 사이 들어온 프레임은 latestFrame 으로 덮어씁니다.
+// =============================================================================
+
 import { SerialPort } from 'serialport';
 import type { HardwareOutputSnapshot, HardwareProfile, HardwareProtection, MotionFrame } from '../protocol.js';
 import {
@@ -253,6 +283,13 @@ export class HardwareController {
     }
   }
 
+  /**
+   * [안전 타이머] 새 모션이 들어올 때마다 타이머를 다시 겁니다.
+   *
+   * 모션이 계속 들어오면 타이머는 계속 리셋되어 발동하지 않습니다.
+   * 반대로 네트워크가 끊겨 모션이 뚝 끊기면 타이머가 살아남아 자동으로 정지시킵니다.
+   * 이게 없으면 연결이 끊긴 순간의 자세로 장비가 계속 유지됩니다.
+   */
   private scheduleSafetyStop() {
     if (!this.safetyTimeoutMs) return;
 
@@ -366,6 +403,13 @@ function normalizeProtection(protection: HardwareProtection): HardwareProtection
   };
 }
 
+/**
+ * 시청자가 설정한 보호 한계를 프레임에 적용합니다.
+ *
+ * 반환값이 undefined 면 "이 프레임은 아예 내보내지 말라"는 뜻입니다(일시정지 상태).
+ * 0을 돌려주지 않고 undefined 를 쓰는 이유: 0도 "0 위치로 움직여라"라는 정상 명령이라
+ * "움직이지 마라"와 구분이 안 되기 때문입니다.
+ */
 function applyProtection(frame: MotionFrame, protection: HardwareProtection): MotionFrame | undefined {
   if (protection.paused) return undefined;
 
