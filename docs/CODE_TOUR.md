@@ -9,25 +9,19 @@
 
 이 프로젝트가 헷갈리는 가장 큰 이유는 **동시에 도는 프로그램이 3개**이기 때문입니다.
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│  1) 릴레이 서버        server/src/**       Node.js 단독 프로세스 │
-│     npm run server:dev 로 따로 띄웁니다. 앱과 완전히 별개입니다. │
-└─────────────────────────────────────────────────────────────┘
-                              ▲
-                              │ HTTP(방 생성/입장) + WebSocket(모션)
-                              ▼
-┌─────────────────────────────────────────────────────────────┐
-│  데스크톱 앱 (Electron) — 이 안에 또 프로세스가 둘             │
-│                                                             │
-│  2) main 프로세스     electron/**                            │
-│     Node.js. 시리얼포트, 파일 저장, 네트워크 담당              │
-│                    ▲                                        │
-│                    │ IPC (preload.cts 를 통해서만)            │
-│                    ▼                                        │
-│  3) 렌더러          src/**                                   │
-│     크롬. React 화면만 담당. Node 기능 차단됨                  │
-└─────────────────────────────────────────────────────────────┘
+```mermaid
+flowchart TB
+    subgraph SRV["1 · 릴레이 서버 — server/src/"]
+        S["Node.js 단독 프로세스<br/>npm run server:dev 로 따로 띄움<br/>앱과 완전히 별개"]
+    end
+
+    subgraph APP["데스크톱 앱 (Electron) — 안에 프로세스가 둘"]
+        M["2 · main 프로세스 — electron/<br/>Node.js<br/>시리얼포트 · 파일 · 네트워크"]
+        R["3 · 렌더러 — src/<br/>크롬<br/>React 화면만 · Node 기능 차단됨"]
+        M <-->|"IPC — preload.cts 를 통해서만"| R
+    end
+
+    S <-->|"HTTP 방 생성·입장<br/>WebSocket 모션"| M
 ```
 
 **왜 이렇게 나눴나?**
@@ -62,36 +56,33 @@
 
 ## 3. 핵심 흐름 ① 방을 만들고 입장하기
 
-```
-[방장 앱]                    [릴레이 서버]                    [시청자 앱]
-    │                             │                              │
-    │ ① POST /api/rooms           │                              │
-    │   방이름/비번/입장방식        │                              │
-    ├────────────────────────────>│                              │
-    │                             │ 방 기록 저장 + hostToken 발급  │
-    │<────────────────────────────┤                              │
-    │   hostToken                 │                              │
-    │                             │                              │
-    │ ② WebSocket 접속 후          │                              │
-    │   room:create (hostToken)   │                              │
-    ├────────────────────────────>│ 토큰 검증 → 이 소켓을 방장으로  │
-    │                             │                              │
-    │                             │      ③ GET /api/rooms         │
-    │                             │<─────────────────────────────┤
-    │                             │  방 목록 (비번은 뺀 정보만)     │
-    │                             ├─────────────────────────────>│
-    │                             │                              │
-    │                             │  ④ POST /api/rooms/:name/join │
-    │                             │<─────────────────────────────┤
-    │                             │  비번/정원 확인 → viewerToken  │
-    │                             ├─────────────────────────────>│
-    │                             │                              │
-    │                             │  ⑤ WebSocket + viewer:join    │
-    │                             │<─────────────────────────────┤
-    │ ⑥ 신청입장이면 승인 요청 도착  │                              │
-    │<────────────────────────────┤                              │
-    │ viewer:approve              │                              │
-    ├────────────────────────────>│  승인 → 방에 합류              │
+```mermaid
+sequenceDiagram
+    participant H as 방장 앱
+    participant S as 릴레이 서버
+    participant V as 시청자 앱
+
+    Note over H,S: ① 방 만들기
+    H->>S: POST /api/rooms (방이름 · 비번 · 입장방식)
+    S-->>H: hostToken
+    H->>S: ② WebSocket + room:create(hostToken)
+    Note over S: 토큰 검증 → 이 소켓을 방장으로 등록
+
+    Note over S,V: ③ 방 찾기
+    V->>S: GET /api/rooms
+    S-->>V: 방 목록 (비밀번호는 뺀 정보만)
+
+    Note over S,V: ④ 입장 신청
+    V->>S: POST /api/rooms/:name/join
+    Note over S: 비밀번호 · 정원 확인
+    S-->>V: viewerToken
+    V->>S: ⑤ WebSocket + viewer:join(viewerToken)
+
+    alt 신청입장 방
+        S->>H: ⑥ viewer:approval-requested
+        H->>S: viewer:approve
+    end
+    S-->>V: 방에 합류
 ```
 
 **왜 HTTP 와 WebSocket 을 둘 다 쓰나?**
@@ -110,41 +101,30 @@
 
 이 프로젝트에서 **가장 중요한 경로**입니다. 화면에서 슬라이더를 움직이면 이 순서로 흐릅니다.
 
-```
-[방장]
- ① 화면에서 슬라이더 조작
-    src/App.tsx  →  window.hapticRelay.sendMotion(강도, 위치)
- ② preload 가 IPC 로 넘김
-    electron/preload.cts  →  ipcRenderer.invoke('hardware:send', ...)
- ③ main 이 받아서 두 갈래로 보냄
-    electron/main.ts  →  publishMotion()
-        ├─ hardware.queueMotion(frame)   ← 내 장비에도 출력
-        └─ relay.publishMotion(frame)    ← 릴레이로 전송
- ④ 최신 프레임만 골라 전송
-    relay-client.ts  →  latestFrame 에 저장 → flushLatest() 에서 20바이트로 인코딩
-                        socket.volatile.emit('m', packet)
+```mermaid
+flowchart TD
+    subgraph HOST["방장"]
+        A1["① 화면 슬라이더 조작<br/><code>src/App.tsx</code><br/>window.hapticRelay.sendMotion()"]
+        A2["② preload 가 IPC 로 전달<br/><code>electron/preload.cts</code>"]
+        A3["③ main 이 두 갈래로 분배<br/><code>electron/main.ts</code> publishMotion()"]
+        A4["④ 최신 프레임만 인코딩해 전송<br/><code>relay-client.ts</code> flushLatest()"]
+    end
 
-[릴레이 서버]
- ⑤ 방장 확인 → 속도 제한 → 방 전체에 전달
-    relay-server.ts  →  forwardMotion()
-                        · hostSocketId 확인 (아무나 못 쏘게)
-                        · refillMotionTokens() 로 초당 개수 제한
-                        · socket.to(방).volatile.emit('m', packet)
+    subgraph SERVER["릴레이 서버"]
+        B1["⑤ forwardMotion()<br/>방장 확인 → 토큰버킷 → 방 전체로"]
+    end
 
-[시청자]
- ⑥ 패킷 받음
-    relay-client.ts  →  socket.on('m')
-                        · decodeMotionPacket()      바이트 → 숫자
-                        · sequenceTracker.accept()  중복/역순 걸러내기
-                        · delayBuffer.enqueue()     영상 싱크용 지연
- ⑦ 지연이 끝나면 main 의 콜백으로
-    electron/main.ts  →  hardware.queueMotion(frame)
- ⑧ 보호 설정 적용 후 장비로
-    hardware-controller.ts
-                        · applyProtection()  강도 상한, 위치 범위, 일시정지
-                        · applyProfile()     내 장비의 스트로크 범위, 방향 반전
-                        · encodeTCodeMotion() → "L04200I16"
-                        · 시리얼 포트에 쓰기
+    subgraph VIEWER["시청자"]
+        C1["⑥ 패킷 수신<br/>디코딩 → 순서 검사 → 지연 버퍼"]
+        C2["⑦ 지연이 끝나면 main 콜백"]
+        C3["⑧ 보호 → 프로필 → T-Code → 시리얼<br/><code>hardware-controller.ts</code>"]
+    end
+
+    HWH["방장 장비"]
+
+    A1 --> A2 --> A3
+    A3 --> HWH
+    A3 --> A4 --> B1 --> C1 --> C2 --> C3
 ```
 
 ### 이 경로에서 꼭 알아야 할 3가지
@@ -168,14 +148,23 @@
 
 사람 몸에 닿는 기기라 정지 경로는 **두 갈래로 동시에** 동작합니다.
 
-```
-방장이 [긴급 정지] 누름
-   ├─ 내 장비 즉시 정지     hardware.emergencyStop()
-   │     → "DSTOP" 전송 + 곧바로 "0 위치로" 명령 한 번 더
-   │       (DSTOP 을 무시하는 펌웨어가 있어서 이중으로 보냅니다)
-   │
-   └─ 방 전체에 정지 신호    relay.emergencyStop() → 서버 → 모든 시청자
-         → 각 시청자 앱이 자기 장비를 정지
+```mermaid
+flowchart TD
+    Btn(["방장이 <b>긴급 정지</b> 누름"])
+    L["hardware.emergencyStop()"]
+    L2["DSTOP 전송<br/>곧바로 '0 위치로' 명령 한 번 더<br/><i>DSTOP 을 무시하는 펌웨어 대비</i>"]
+    HWH(["방장 장비 정지"])
+
+    R["relay.emergencyStop()"]
+    S["서버 · socket.to(방)"]
+    V["시청자 앱 onEmergencyStop"]
+    HWV(["시청자 장비 정지"])
+
+    Safety["<b>자동 안전장치</b><br/>safety timeout<br/>새 모션이 일정 시간 안 오면 발동"]
+
+    Btn --> L --> L2 --> HWH
+    Btn --> R --> S --> V --> HWV
+    Safety -.-> L
 ```
 
 추가로 **자동 안전장치**가 하나 더 있습니다.
@@ -236,7 +225,7 @@
 npm run lint          # 타입 오류 확인. 가장 빠릅니다. 저장할 때마다 돌려도 됩니다.
 npm run test:motion   # 패킷 인코딩/디코딩, 순서 추적, 지연 버퍼
 npm run test:electron # preload 형식, 설정 저장, T-Code 인코딩
-npm run test:smoke    # 서버를 직접 띄워 방 생성~긴급정지까지 13개 항목
+npm run test:smoke    # 서버를 직접 띄워 방 생성~긴급정지까지 24개 항목
 npm run build         # 전체 빌드
 ```
 

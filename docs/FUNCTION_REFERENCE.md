@@ -12,6 +12,28 @@
 | C. 서버 통신 | `electron/services/relay-client.ts` + `server/src/` | 방 관리, 모션 중계 |
 | D. 하드웨어 출력 | `electron/services/hardware-*`, `tcode-encoder.ts` | 시리얼 포트로 장비 구동 |
 
+```mermaid
+flowchart LR
+    subgraph A["A · 클라이언트 (src/)"]
+        A1["화면 · 슬라이더 · 패턴 설정"]
+    end
+    subgraph B["B · 모션 생성 (demo-motion-*)"]
+        B1["DemoMotionStream<br/>33ms 타이머"]
+    end
+    subgraph C["C · 서버 통신 (relay-client + server/)"]
+        C1["RelayClient"]
+        C2["릴레이 서버"]
+    end
+    subgraph D["D · 하드웨어 출력 (hardware-controller)"]
+        D1["보호 · 프로필 · T-Code"]
+    end
+
+    A1 -->|preload IPC| B1
+    B1 --> D1
+    B1 --> C1
+    C1 <-->|WebSocket| C2
+```
+
 > **먼저 짚을 것 — "스크립트 재생"의 현재 상태**
 > 파일로 된 스크립트(funscript 등)를 읽어 재생하는 기능은 **아직 없습니다.**
 > 지금 있는 것은 **수식으로 파형을 생성해 재생하는** 자동 패턴입니다(사인/삼각/펄스/톱니).
@@ -78,6 +100,28 @@
 | `pattern` | `startMotionPattern(config)` | 수식으로 파형을 만들어 30Hz로 전송 |
 
 ### B-2. 시작 → 재생 → 중지 순서
+
+```mermaid
+flowchart TD
+    Btn["MotionDemoPanel · 시작 버튼"]
+    Toggle["App.tsx · toggleMotionDemo()"]
+    Valid["validateMotionPatternConfig()<br/>실패하면 여기서 끊김"]
+    Start["DemoMotionStream.startPattern()<br/>safeTransition → ensureTimer"]
+    Tick{"33ms 타이머<br/>(30Hz)"}
+    Calc["calculatePatternPosition()<br/>phase → 파형 → 범위 매핑"]
+    Ramp["진입 램프 300ms<br/>이전 위치에서 부드럽게"]
+    Pub["main.ts · publishMotion(frame)"]
+    HW["D · 내 장비"]
+    RC["C · 릴레이"]
+    Stop["stop() · clearTimer<br/>+ publishSafeStop (강도 0)"]
+
+    Btn --> Toggle --> Valid --> Start --> Tick
+    Tick --> Calc --> Ramp --> Pub
+    Pub --> HW
+    Pub --> RC
+    Tick -.중지.-> Stop
+```
+
 
 ```
 [화면] MotionDemoPanel 시작 버튼
@@ -146,6 +190,36 @@
 ---
 
 ## C. 서버 통신
+
+```mermaid
+sequenceDiagram
+    participant H as 방장 앱
+    participant S as 릴레이 서버
+    participant V as 시청자 앱
+
+    H->>S: POST /api/rooms (방이름·비번·입장방식)
+    S-->>H: hostToken
+    H->>S: WebSocket 접속 + room:create(hostToken)
+    Note over S: 토큰 검증 후 이 소켓을 방장으로 등록
+
+    V->>S: GET /api/rooms
+    S-->>V: 방 목록 (비번 제외)
+    V->>S: POST /api/rooms/:name/join
+    Note over S: 비번·정원·차단 확인
+    S-->>V: viewerToken
+    V->>S: WebSocket 접속 + viewer:join(viewerToken)
+
+    alt 신청입장 방
+        S->>H: viewer:approval-requested
+        H->>S: viewer:approve
+    end
+    S-->>V: 방 합류 완료
+
+    loop 시연 중 (최대 60Hz)
+        H->>S: m (20바이트 모션 패킷)
+        S->>V: m (토큰버킷 통과분만)
+    end
+```
 
 ### C-1. 앱 쪽 — `RelayClient` (`electron/services/relay-client.ts`)
 
@@ -302,6 +376,23 @@ flushLatest()
 
 ### D-4. 정지
 
+```mermaid
+flowchart TD
+    Btn["방장 · 긴급 정지 버튼"]
+    L["hardware.emergencyStop()<br/>DSTOP + 0위치 명령"]
+    R["relay.emergencyStop()<br/>room:stop 전송"]
+    S["서버 handleEmergencyStop<br/>socket.to(방) = 방장 제외"]
+    V["시청자 앱 onEmergencyStop"]
+    VH["시청자 장비 정지"]
+    HH["방장 장비 정지"]
+
+    Btn --> L --> HH
+    Btn --> R --> S --> V --> VH
+
+    Timer["안전 타이머<br/>새 모션이 끊기면 자동 발동"] -.-> L
+```
+
+
 | 함수 | 설명 |
 | --- | --- |
 | `emergencyStop()` | 타이머 정리 → `encodeTCodeStop()` → `DSTOP` + 0 위치 명령. 쓰기 실패 시 `{ stopped:false }` |
@@ -322,20 +413,27 @@ flushLatest()
 
 ---
 
-## 전체를 한 줄로
+## 전체를 한 장으로
 
+```mermaid
+flowchart TD
+    UI["<b>A</b> 화면 · 슬라이더 / 패턴 설정"]
+    Demo["<b>B</b> DemoMotionStream<br/>33ms 마다 프레임 생성"]
+    Pub["main.ts · publishMotion(frame)"]
+    HW1["<b>D</b> 방장 장비 출력<br/>보호 → 프로필 → T-Code → 시리얼"]
+    RC["<b>C</b> RelayClient.publishMotion<br/>latestFrame 에 덮어쓰기"]
+    Flush["<b>C</b> flushLatest<br/>20바이트 인코딩 · volatile emit"]
+    SRV["<b>C</b> 서버 forwardMotion<br/>방장 확인 → 토큰버킷 → 방에 중계"]
+    RX["<b>C</b> 시청자 수신<br/>디코딩 → 순서검사 → 지연버퍼"]
+    HW2["<b>D</b> 시청자 장비 출력"]
+
+    UI -->|preload IPC| Demo --> Pub
+    Pub --> HW1
+    Pub --> RC --> Flush -->|WebSocket| SRV -->|WebSocket| RX --> HW2
 ```
-[A 클라이언트] 슬라이더/패턴 설정
-      ↓ preload IPC
-[B 재생]  DemoMotionStream 이 30Hz 로 프레임 생성
-      ↓ publishMotion 이 두 갈래로 분배
-      ├──────────────────────────────┐
-[D 하드웨어] 내 장비 출력        [C 통신] 릴레이 전송
-                                      ↓ 서버가 방 전체에 중계
-                                 [C 통신] 시청자 수신 → 순서 검사 → 지연 버퍼
-                                      ↓
-                                 [D 하드웨어] 시청자 장비 출력
-```
+
+각 단계에서 **최신 프레임 하나만 남기고 나머지는 버립니다.** `latestFrame`이 `RelayClient`와
+`HardwareController` 양쪽에 따로 있는 이유이고, `volatile`을 쓰는 이유이기도 합니다.
 
 ## 알려진 결함
 
